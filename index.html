@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#f5f2ed" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151413" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Timer">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<title>Timer</title>
+<style>
+  :root {
+    --bg: #f5f2ed;
+    --surface: #ebe6df;
+    --surface-2: #e2dcd3;
+    --text: #24211e;
+    --muted: #8a837a;
+    --accent: #4f8c60;
+    --accent-bg: rgba(95, 154, 110, .17);
+    --warm: #b9793c;
+    --warm-bg: rgba(201, 138, 75, .17);
+    --track: rgba(36, 33, 30, .08);
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151413;
+      --surface: #1f1d1b;
+      --surface-2: #2a2825;
+      --text: #f2eee8;
+      --muted: #8c867e;
+      --accent: #9fd0a8;
+      --accent-bg: rgba(159, 208, 168, .14);
+      --warm: #f0b77e;
+      --warm-bg: rgba(240, 183, 126, .14);
+      --track: rgba(242, 238, 232, .07);
+    }
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+  body {
+    font-family: ui-rounded, "SF Pro Rounded", -apple-system, system-ui, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    touch-action: manipulation;
+    overscroll-behavior: none;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; }
+
+  .app {
+    min-height: 100%;
+    max-width: 440px;
+    margin: 0 auto;
+    display: flex; flex-direction: column; align-items: center;
+    gap: 28px;
+    padding: calc(env(safe-area-inset-top) + 20px) 20px calc(env(safe-area-inset-bottom) + 20px);
+  }
+
+  .stage {
+    width: 100%; max-width: 330px; aspect-ratio: 1;
+    position: relative; display: grid; place-items: center;
+    margin-top: 3vh;
+  }
+  .stage > * { grid-area: 1 / 1; }
+
+  /* ---------- Wheel picker ---------- */
+  .picker { position: relative; display: flex; width: 100%; height: 220px; }
+  .band {
+    position: absolute; left: 0; right: 0; top: 88px; height: 44px;
+    background: var(--surface); border-radius: 14px;
+  }
+  .colwrap { position: relative; flex: 1; }
+  .col {
+    height: 100%; overflow-y: scroll;
+    scroll-snap-type: y mandatory; scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(transparent, #000 32%, #000 68%, transparent);
+            mask-image: linear-gradient(transparent, #000 32%, #000 68%, transparent);
+  }
+  .col::-webkit-scrollbar { display: none; }
+  .col ul { list-style: none; margin: 0; padding: 88px 0; }
+  .col li {
+    height: 44px; line-height: 44px; scroll-snap-align: center;
+    text-align: right; padding-right: 54px;
+    font-size: 24px; font-variant-numeric: tabular-nums;
+  }
+  .unit {
+    position: absolute; top: 88px; right: 10px; width: 40px;
+    line-height: 44px; font-size: 15px; font-weight: 600;
+    pointer-events: none;
+  }
+
+  /* ---------- Ring ---------- */
+  .ring { position: relative; width: 100%; height: 100%; display: none; }
+  .ring svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .ring .track { fill: none; stroke: var(--track); stroke-width: 5; }
+  .ring .prog {
+    fill: none; stroke: var(--accent); stroke-width: 5; stroke-linecap: round;
+    transition: stroke .4s ease;
+  }
+  .ring .tick { fill: var(--bg); stroke: var(--muted); stroke-width: 1.6; transition: all .3s; }
+  .ring .tick.passed { fill: var(--muted); }
+  .readout {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  }
+  .time {
+    font-size: clamp(54px, 17vw, 76px); font-weight: 300;
+    font-variant-numeric: tabular-nums; letter-spacing: -.02em;
+  }
+  .ends {
+    display: flex; align-items: center; gap: 6px;
+    color: var(--muted); font-size: 16px; font-variant-numeric: tabular-nums;
+  }
+  .ends svg { width: 14px; height: 14px; }
+
+  [data-status="paused"] .ring .prog { stroke: var(--muted); }
+  [data-status="paused"] .time { opacity: .55; }
+  [data-status="done"] .ring .prog { animation: breathe 2.8s ease-in-out infinite; }
+  @keyframes breathe { 50% { opacity: .35; } }
+
+  [data-status="idle"] .picker { display: flex; }
+  [data-status]:not([data-status="idle"]) .picker { display: none; }
+  [data-status]:not([data-status="idle"]) .ring { display: block; }
+
+  /* ---------- Controls ---------- */
+  .controls { width: 100%; max-width: 330px; display: flex; justify-content: space-between; }
+  .btn {
+    width: 82px; height: 82px; border-radius: 50%;
+    font-size: 16px; font-weight: 600;
+    background: var(--surface-2);
+    transition: transform .15s ease, opacity .2s, background .2s, color .2s;
+  }
+  .btn:active { transform: scale(.95); }
+  .btn:disabled { opacity: .4; }
+  .btn.go { background: var(--accent-bg); color: var(--accent); }
+  .btn.pause { background: var(--warm-bg); color: var(--warm); }
+  .stop {
+    display: none; width: 100%; height: 64px; border-radius: 32px;
+    font-size: 18px; font-weight: 600;
+    background: var(--accent-bg); color: var(--accent);
+  }
+  .stop:active { transform: scale(.98); }
+  [data-status="done"] .controls .btn { display: none; }
+  [data-status="done"] .stop { display: block; }
+
+  /* ---------- Chime settings ---------- */
+  .card {
+    width: 100%; margin-top: auto;
+    background: var(--surface); border-radius: 22px; padding: 16px;
+  }
+  .card h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+  .card p { margin: 0 0 14px; font-size: 13.5px; line-height: 1.4; color: var(--muted); }
+  .pills { display: flex; gap: 8px; }
+  .pill {
+    flex: 1; height: 44px; border-radius: 22px;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+    background: var(--surface-2); color: var(--muted);
+    font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums;
+    transition: background .2s, color .2s, transform .15s;
+  }
+  .pill:active { transform: scale(.96); }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid currentColor; transition: background .2s; }
+  .pill.on { background: var(--accent-bg); color: var(--accent); }
+  .pill.on .dot { background: currentColor; }
+</style>
+</head>
+<body>
+<main class="app" id="app" data-status="idle">
+  <div class="stage">
+    <div class="picker" id="picker">
+      <div class="band"></div>
+      <div class="colwrap"><div class="col" id="colH"></div><span class="unit">hr</span></div>
+      <div class="colwrap"><div class="col" id="colM"></div><span class="unit">min</span></div>
+      <div class="colwrap"><div class="col" id="colS"></div><span class="unit">sec</span></div>
+    </div>
+
+    <div class="ring" id="ring">
+      <svg viewBox="0 0 200 200" aria-hidden="true">
+        <circle class="track" cx="100" cy="100" r="92"/>
+        <circle class="prog" id="prog" cx="100" cy="100" r="92" transform="rotate(-90 100 100)"/>
+        <g id="ticks"></g>
+      </svg>
+      <div class="readout">
+        <div class="time" id="time">0:00</div>
+        <div class="ends" id="ends"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <button class="btn" id="cancel" disabled>Cancel</button>
+    <button class="btn go" id="main">Start</button>
+  </div>
+  <button class="stop" id="stop">Stop</button>
+
+  <section class="card">
+    <h2>Gentle chimes</h2>
+    <p>A soft chime when this much time is left. The end chime repeats quietly until you stop it.</p>
+    <div class="pills" id="pills">
+      <button class="pill" data-min="10"><span class="dot"></span>10 min</button>
+      <button class="pill" data-min="5"><span class="dot"></span>5 min</button>
+      <button class="pill" data-min="1"><span class="dot"></span>1 min</button>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const ITEM = 44, C = 2 * Math.PI * 92;
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+  };
+
+  let settings = Object.assign({ marks: [10, 5, 1], h: 0, m: 10, s: 0 }, store.get('settings', {}));
+  let state = store.get('state', null); // { status, total, endAt, remaining, fired[] }
+  const saveSettings = () => store.set('settings', settings);
+  const saveState = () => store.set('state', state);
+
+  /* ---------------- Audio ---------------- */
+  let ctx, master;
+  function audio() {
+    if (!ctx) {
+      // 'playback' lets chimes sound even with the ring/silent switch on.
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass'; lp.frequency.value = 4200;
+      master = ctx.createGain(); master.gain.value = 0.55;
+      master.connect(lp); lp.connect(ctx.destination);
+    }
+    if (ctx.state !== 'running') ctx.resume().catch(() => {});
+    return ctx;
+  }
+  function unlock() {
+    const c = audio();
+    const s = c.createBufferSource();
+    s.buffer = c.createBuffer(1, 1, 22050);
+    s.connect(c.destination); s.start(0);
+  }
+  // A soft bell: sine partials, gentle attack, long exponential tail.
+  function bell(when, freq, vol = 1) {
+    const c = audio();
+    [[1, 1, 2.8], [2, .2, 1.4], [3.01, .05, .7], [4.16, .025, .45]].forEach(([r, g, d]) => {
+      const o = c.createOscillator(), gn = c.createGain();
+      o.type = 'sine'; o.frequency.value = freq * r;
+      gn.gain.setValueAtTime(0.0001, when);
+      gn.gain.exponentialRampToValueAtTime(0.2 * g * vol, when + 0.025);
+      gn.gain.exponentialRampToValueAtTime(0.0001, when + d);
+      o.connect(gn).connect(master);
+      o.start(when); o.stop(when + d + 0.05);
+    });
+  }
+  const NOTES = [784, 1047, 1319]; // G5, C6, E6
+  function chime(mark) {
+    const c = audio(), t = c.currentTime + 0.05;
+    const n = mark >= 10 ? 3 : mark >= 5 ? 2 : 1;
+    for (let i = 0; i < n; i++) bell(t + i * 0.34, NOTES[i], 0.9);
+  }
+
+  let alarmTimer = null, alarmCount = 0;
+  function alarmMotif() {
+    const c = audio(), t = c.currentTime + 0.05;
+    const vol = Math.min(1, 0.55 + alarmCount * 0.08); // eases in over the first few repeats
+    bell(t, 1319, vol);
+    bell(t + 0.42, 1047, vol * 0.9);
+    alarmCount++;
+    // Give up after ~10 minutes so it never chimes all day.
+    if (alarmCount > 210) stopAlarm();
+  }
+  function startAlarm() {
+    if (alarmTimer) return;
+    alarmCount = 0; alarmMotif();
+    alarmTimer = setInterval(alarmMotif, 2800);
+  }
+  function stopAlarm() { clearInterval(alarmTimer); alarmTimer = null; }
+
+  /* ---------------- Wake lock ---------------- */
+  let wake = null;
+  async function keepAwake(on) {
+    try {
+      if (on && !wake && 'wakeLock' in navigator) {
+        wake = await navigator.wakeLock.request('screen');
+        wake.addEventListener('release', () => { wake = null; });
+      } else if (!on && wake) { await wake.release(); wake = null; }
+    } catch {}
+  }
+
+  /* ---------------- Picker ---------------- */
+  const cols = { h: $('colH'), m: $('colM'), s: $('colS') };
+  function buildCol(el, max) {
+    const ul = document.createElement('ul');
+    for (let i = 0; i <= max; i++) {
+      const li = document.createElement('li');
+      li.textContent = i;
+      li.onclick = () => el.scrollTo({ top: i * ITEM, behavior: 'smooth' });
+      ul.appendChild(li);
+    }
+    el.appendChild(ul);
+  }
+  buildCol(cols.h, 23); buildCol(cols.m, 59); buildCol(cols.s, 59);
+  const colVal = el => Math.max(0, Math.min(el.firstChild.children.length - 1, Math.round(el.scrollTop / ITEM)));
+  function syncPicker() {
+    for (const k in cols) cols[k].scrollTop = settings[k] * ITEM;
+  }
+  for (const k in cols) {
+    let t;
+    cols[k].addEventListener('scroll', () => {
+      clearTimeout(t);
+      settings[k] = colVal(cols[k]);
+      updateMainButton();
+      t = setTimeout(saveSettings, 150);
+    }, { passive: true });
+  }
+  const pickedMs = () => (settings.h * 3600 + settings.m * 60 + settings.s) * 1000;
+
+  /* ---------------- Chime pills ---------------- */
+  const pills = [...document.querySelectorAll('.pill')];
+  function renderPills() {
+    pills.forEach(p => p.classList.toggle('on', settings.marks.includes(+p.dataset.min)));
+  }
+  pills.forEach(p => p.addEventListener('click', () => {
+    const m = +p.dataset.min;
+    if (settings.marks.includes(m)) settings.marks = settings.marks.filter(x => x !== m);
+    else {
+      settings.marks.push(m);
+      unlock(); chime(m); // preview
+      // If that point already passed in a running timer, don't fire it late.
+      if (state && remaining() <= m * 60000 && !state.fired.includes(m)) state.fired.push(m);
+    }
+    saveSettings(); saveState(); renderPills(); renderTicks();
+  }));
+
+  /* ---------------- Timer ---------------- */
+  const now = () => Date.now();
+  function remaining() {
+    if (!state) return 0;
+    if (state.status === 'running') return Math.max(0, state.endAt - now());
+    if (state.status === 'paused') return state.remaining;
+    return 0;
+  }
+  function fmt(ms) {
+    const t = Math.ceil(ms / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
+    const ss = String(s).padStart(2, '0');
+    return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+  }
+  const BELL = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-1.6 1.6a.8.8 0 0 0 .57 1.4h16.06a.8.8 0 0 0 .57-1.4Z"/></svg>';
+
+  function start() {
+    const total = pickedMs();
+    if (!total) return;
+    unlock();
+    state = {
+      status: 'running', total, endAt: now() + total,
+      fired: settings.marks.filter(m => m * 60000 >= total)
+    };
+    saveState(); keepAwake(true); render();
+  }
+  function pause() {
+    state.remaining = remaining(); state.status = 'paused';
+    saveState(); render();
+  }
+  function resume() {
+    unlock();
+    state.endAt = now() + state.remaining; state.status = 'running';
+    saveState(); keepAwake(true); render();
+  }
+  function reset() {
+    stopAlarm(); state = null; saveState(); keepAwake(false); render();
+    requestAnimationFrame(syncPicker);
+  }
+
+  function tick() {
+    if (!state || state.status !== 'running') return;
+    const rem = remaining();
+    for (const m of settings.marks) {
+      const ms = m * 60000;
+      if (ms < state.total && rem <= ms && !state.fired.includes(m)) {
+        state.fired.push(m); saveState();
+        if (ms - rem < 5000) chime(m); // skip if we were asleep and it's long past
+        renderTicks();
+      }
+    }
+    if (rem <= 0) {
+      state.status = 'done'; saveState(); render();
+      if (now() - state.endAt < 10 * 60000) startAlarm();
+    }
+  }
+
+  function renderTicks() {
+    const g = $('ticks'); g.innerHTML = '';
+    if (!state) return;
+    const rem = remaining();
+    settings.marks.forEach(m => {
+      const ms = m * 60000;
+      if (ms >= state.total) return;
+      const a = ms / state.total * 2 * Math.PI;
+      const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('cx', 100 + 92 * Math.sin(a));
+      c.setAttribute('cy', 100 - 92 * Math.cos(a));
+      c.setAttribute('r', 3.6);
+      c.setAttribute('class', 'tick' + (rem <= ms ? ' passed' : ''));
+      g.appendChild(c);
+    });
+  }
+
+  function updateMainButton() {
+    const b = $('main');
+    if (!state) { b.textContent = 'Start'; b.className = 'btn go'; b.disabled = pickedMs() === 0; }
+    else if (state.status === 'running') { b.textContent = 'Pause'; b.className = 'btn pause'; b.disabled = false; }
+    else { b.textContent = 'Resume'; b.className = 'btn go'; b.disabled = false; }
+    $('cancel').disabled = !state;
+  }
+
+  function render() {
+    $('app').dataset.status = state ? state.status : 'idle';
+    updateMainButton(); renderTicks(); frame();
+  }
+
+  function frame() {
+    if (!state) return;
+    const rem = remaining();
+    if (state.status === 'done') {
+      $('time').textContent = '+' + fmt(Math.max(0, now() - state.endAt - 999));
+      $('ends').innerHTML = BELL + "Time's up";
+      $('prog').style.strokeDasharray = C; $('prog').style.strokeDashoffset = 0;
+      return;
+    }
+    $('time').textContent = fmt(rem);
+    $('prog').style.strokeDasharray = C;
+    $('prog').style.strokeDashoffset = C * (1 - rem / state.total);
+    $('ends').innerHTML = state.status === 'paused'
+      ? 'Paused'
+      : BELL + new Date(state.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
+
+  (function loop() { tick(); frame(); requestAnimationFrame(loop); })();
+  setInterval(tick, 500); // keeps checking even if animation frames are throttled
+
+  $('main').onclick = () => {
+    if (!state) start();
+    else if (state.status === 'running') pause();
+    else resume();
+  };
+  $('cancel').onclick = reset;
+  $('stop').onclick = reset;
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (state) keepAwake(true);
+    if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
+    tick(); render();
+  });
+  // iOS can suspend audio after an interruption; any touch revives it.
+  document.addEventListener('touchstart', () => { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); }, { passive: true });
+
+  /* ---------------- Boot ---------------- */
+  if (state && state.status === 'done' && now() - state.endAt > 60 * 60000) state = null;
+  if (state && state.status === 'running' && remaining() <= 0) {
+    state.status = 'done'; saveState(); // audio needs a tap after a reload, so stay quiet
+  }
+  renderPills(); render();
+  requestAnimationFrame(syncPicker);
+  if (state) keepAwake(true);
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
+</script>
+</body>
+</html>
