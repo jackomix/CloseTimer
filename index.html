@@ -223,12 +223,14 @@
      episode: silence, the reminder chimes at the right moments, then the end
      chime repeating. Once it's playing, iOS just plays it to the end, and no
      code has to wake up. The track is rebuilt whenever the plan changes (start,
-     resume, toggling a chime). It's stored as 8 kHz µ-law (8 KB a second), which
-     is plenty for soft, low chimes and keeps a long timer to a few MB. */
+     resume, toggling a chime). It is clean 16-bit audio at 11 kHz (22 KB a
+     second); very long timers fall back to a compact µ-law format. */
   try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
   const player = $('player');
-  const RATE = 8000;
-  const GAP = 20, ROUNDS = 30; // end chime: every 20s for 10 minutes
+  const RATE = 11025;
+  const GAP = 8, ROUNDS = 75; // end chime: every 8s for 10 minutes
+  const COMPACT_AFTER = 40 * 60; // seconds of track before switching to µ-law
+  const setSession = () => { try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {} };
   const sounds = {};
 
   // µ-law encode/decode (G.711).
@@ -248,16 +250,22 @@
   }
   const SILENT = mulaw(0);
 
-  function wav(bytes) {
-    const h = new DataView(new ArrayBuffer(58));
+  // data: Int16Array (PCM) or Uint8Array (µ-law).
+  function wav(data) {
+    const ulaw = data instanceof Uint8Array, bytes = data.byteLength;
+    const h = new DataView(new ArrayBuffer(ulaw ? 58 : 44));
     const w = (o, str) => { for (let i = 0; i < str.length; i++) h.setUint8(o + i, str.charCodeAt(i)); };
-    w(0, 'RIFF'); h.setUint32(4, 50 + bytes.length, true); w(8, 'WAVE');
-    w(12, 'fmt '); h.setUint32(16, 18, true); h.setUint16(20, 7, true); h.setUint16(22, 1, true);
-    h.setUint32(24, RATE, true); h.setUint32(28, RATE, true); h.setUint16(32, 1, true);
-    h.setUint16(34, 8, true); h.setUint16(36, 0, true);
-    w(38, 'fact'); h.setUint32(42, 4, true); h.setUint32(46, bytes.length, true);
-    w(50, 'data'); h.setUint32(54, bytes.length, true);
-    return URL.createObjectURL(new Blob([h.buffer, bytes], { type: 'audio/wav' }));
+    w(0, 'RIFF'); h.setUint32(4, h.byteLength - 8 + bytes, true); w(8, 'WAVE');
+    w(12, 'fmt '); h.setUint32(16, ulaw ? 18 : 16, true); h.setUint16(20, ulaw ? 7 : 1, true);
+    h.setUint16(22, 1, true); h.setUint32(24, RATE, true);
+    h.setUint32(28, RATE * (ulaw ? 1 : 2), true); h.setUint16(32, ulaw ? 1 : 2, true);
+    h.setUint16(34, ulaw ? 8 : 16, true);
+    if (ulaw) {
+      h.setUint16(36, 0, true);
+      w(38, 'fact'); h.setUint32(42, 4, true); h.setUint32(46, bytes, true);
+    }
+    w(h.byteLength - 8, 'data'); h.setUint32(h.byteLength - 4, bytes, true);
+    return URL.createObjectURL(new Blob([h.buffer, data], { type: 'audio/wav' }));
   }
 
   // Render one sound. `notes` = [time, freq, volume, kind]. Normalised so the
@@ -267,11 +275,12 @@
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass'; lp.frequency.value = 3000; lp.connect(ctx.destination);
     for (const [t, f, vol, kind] of notes) {
-      // bell: quick, clear strike.  bowl: slower bloom, long warm tail, slight shimmer.
-      const parts = kind === 'bowl'
-        ? [[1, 1, 7], [1.004, .6, 7], [2.0, .3, 4.5], [2.76, .12, 3], [5.4, .02, 1.2]]
-        : [[1, 1, 2.6], [2, .18, 1.3], [3.01, .04, .7], [4.16, .02, .45]];
-      const attack = kind === 'bowl' ? 0.06 : 0.025;
+      // Mostly pure tone with a touch of octave and fifth above: round and clean,
+      // no clashing overtones. 'soft' blooms more slowly and rings longer.
+      const parts = kind === 'soft'
+        ? [[1, 1, 4], [2, .12, 2.2], [3, .03, 1.2]]
+        : [[1, 1, 2.6], [2, .12, 1.3], [3, .03, .7]];
+      const attack = kind === 'soft' ? 0.05 : 0.02;
       for (const [r, g, d] of parts) {
         const o = ctx.createOscillator(), gn = ctx.createGain();
         o.frequency.value = f * r;
@@ -292,18 +301,21 @@
     sounds.w10 = await renderClip(3.6, WARN.map((f, i) => [i * .36, f, 1, 'bell']), .5);
     sounds.w5 = await renderClip(3.2, WARN.slice(0, 2).map((f, i) => [i * .36, f, 1, 'bell']), .5);
     sounds.w1 = await renderClip(2.8, [[0, WARN[0], 1, 'bell']], .5);
-    // End chime: low, warm two-tone bowl, F3 then A3.
-    sounds.end = await renderClip(9, [[0, 174.61, 1, 'bowl'], [1.6, 220, .85, 'bowl']], .6);
+    // End chime: a gentle high-then-low pair, C5 then F4.
+    sounds.end = await renderClip(5.5, [[0, 523.25, .85, 'soft'], [0.9, 349.23, 1, 'soft']], .6);
   })();
 
   // Mix sounds into one track. events = [[seconds, sound, gain], ...]
   function buildTrack(events, seconds) {
     let len = Math.ceil(seconds * RATE); len += len & 1;
-    const out = new Uint8Array(len).fill(SILENT);
+    const ulaw = seconds > COMPACT_AFTER;
+    const out = ulaw ? new Uint8Array(len).fill(SILENT) : new Int16Array(len);
     for (const [t, snd, g] of events) {
       const o = Math.round(t * RATE);
-      for (let i = 0; i < snd.length && o + i < len; i++) {
-        if (o + i >= 0) out[o + i] = mulaw(UNMU[out[o + i]] + snd[i] * g);
+      for (let i = Math.max(0, -o); i < snd.length && o + i < len; i++) {
+        const k = o + i;
+        if (ulaw) out[k] = mulaw(UNMU[out[k]] + snd[i] * g);
+        else out[k] = Math.max(-32767, Math.min(32767, out[k] + Math.round(snd[i] * g * 32767)));
       }
     }
     return wav(out);
@@ -331,7 +343,7 @@
   let trackUrl = null, trackStart = 0, needsSync = false;
   function setSrc(url) {
     if (trackUrl && trackUrl !== url) URL.revokeObjectURL(trackUrl);
-    trackUrl = url; player.loop = false; player.src = url;
+    trackUrl = url; player.loop = false; player.src = url; setSession();
   }
   // Build and play the track. Called inside a tap: iOS requires the first
   // play() to come from one, and allows later ones on the same element.
@@ -339,7 +351,7 @@
     mode = 'track';
     if (!sounds.end) {
       // Sounds still rendering (only right after launch): unlock now, play when ready.
-      setSrc(wav(new Uint8Array(RATE / 10).fill(SILENT)));
+      setSrc(wav(new Int16Array(1102)));
       player.play().catch(() => {});
       ready.then(() => { if (mode === 'track') playTrack(); });
       return;
