@@ -217,35 +217,57 @@
   const saveState = () => store.set('state', state);
 
   /* ---------------- Audio ----------------
-     iOS freezes a home-screen web app soon after it stops making sound. So while a
-     timer runs, one <audio> element plays a looping, inaudible track. That keeps the
-     app awake in the background and on the lock screen, so chimes still fire. Every
-     sound is rendered once into a small WAV and played through that same element. */
+     iOS pauses a home-screen web app's short, looping or silent sounds when the
+     phone locks, and the app's code sleeps too, so it can't schedule anything.
+     So each run of the timer becomes ONE continuous audio track, like a podcast
+     episode: silence, the reminder chimes at the right moments, then the end
+     chime repeating. Once it's playing, iOS just plays it to the end, and no
+     code has to wake up. The track is rebuilt whenever the plan changes (start,
+     resume, toggling a chime). It's stored as 8 kHz µ-law (8 KB a second), which
+     is plenty for soft, low chimes and keeps a long timer to a few MB. */
   try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
   const player = $('player');
-  const clips = {};
-  const RATE = 22050; // plenty for soft, low sounds; keeps clips small
+  const RATE = 8000;
+  const GAP = 20, ROUNDS = 30; // end chime: every 20s for 10 minutes
+  const sounds = {};
 
-  function toWav(data) {
-    const buf = new ArrayBuffer(44 + data.length * 2), v = new DataView(buf);
-    const w = (o, str) => [...str].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-    w(0, 'RIFF'); v.setUint32(4, 36 + data.length * 2, true); w(8, 'WAVEfmt ');
-    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-    v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true);
-    v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-    w(36, 'data'); v.setUint32(40, data.length * 2, true);
-    for (let i = 0; i < data.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, data[i])) * 32767, true);
-    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  // µ-law encode/decode (G.711).
+  function mulaw(x) {
+    let s = Math.round(Math.max(-1, Math.min(1, x)) * 32767);
+    const sign = s < 0 ? 0x80 : 0;
+    if (sign) s = -s;
+    s = Math.min(s, 32635) + 0x84;
+    let e = 7;
+    for (let m = 0x4000; !(s & m) && e > 0; e--, m >>= 1);
+    return ~(sign | (e << 4) | ((s >> (e + 3)) & 0x0F)) & 0xFF;
+  }
+  const UNMU = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const u = ~i & 0xFF, e = (u >> 4) & 7, s = (((u & 0x0F) << 3) + 0x84 << e) - 0x84;
+    UNMU[i] = (u & 0x80 ? -s : s) / 32768;
+  }
+  const SILENT = mulaw(0);
+
+  function wav(bytes) {
+    const h = new DataView(new ArrayBuffer(58));
+    const w = (o, str) => { for (let i = 0; i < str.length; i++) h.setUint8(o + i, str.charCodeAt(i)); };
+    w(0, 'RIFF'); h.setUint32(4, 50 + bytes.length, true); w(8, 'WAVE');
+    w(12, 'fmt '); h.setUint32(16, 18, true); h.setUint16(20, 7, true); h.setUint16(22, 1, true);
+    h.setUint32(24, RATE, true); h.setUint32(28, RATE, true); h.setUint16(32, 1, true);
+    h.setUint16(34, 8, true); h.setUint16(36, 0, true);
+    w(38, 'fact'); h.setUint32(42, 4, true); h.setUint32(46, bytes.length, true);
+    w(50, 'data'); h.setUint32(54, bytes.length, true);
+    return URL.createObjectURL(new Blob([h.buffer, bytes], { type: 'audio/wav' }));
   }
 
-  // Render a clip. `notes` = [time, freq, volume, kind]. Normalised so the loudest
-  // moment hits `peak`, which keeps the loudness predictable on every device.
+  // Render one sound. `notes` = [time, freq, volume, kind]. Normalised so the
+  // loudest moment hits `peak`, which keeps loudness predictable everywhere.
   async function renderClip(seconds, notes, peak) {
     const ctx = new OfflineAudioContext(1, Math.ceil(seconds * RATE), RATE);
     const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass'; lp.frequency.value = 3200; lp.connect(ctx.destination);
+    lp.type = 'lowpass'; lp.frequency.value = 3000; lp.connect(ctx.destination);
     for (const [t, f, vol, kind] of notes) {
-      // bell: bright, quick strike.  bowl: slower bloom, long warm tail, slight shimmer.
+      // bell: quick, clear strike.  bowl: slower bloom, long warm tail, slight shimmer.
       const parts = kind === 'bowl'
         ? [[1, 1, 7], [1.004, .6, 7], [2.0, .3, 4.5], [2.76, .12, 3], [5.4, .02, 1.2]]
         : [[1, 1, 2.6], [2, .18, 1.3], [3.01, .04, .7], [4.16, .02, .45]];
@@ -262,51 +284,101 @@
     const data = (await ctx.startRendering()).getChannelData(0);
     let max = 0; for (const x of data) max = Math.max(max, Math.abs(x));
     if (max) for (let i = 0; i < data.length; i++) data[i] *= peak / max;
-    return toWav(data);
+    return data;
   }
 
   const WARN = [392, 523.25, 659.25]; // G4, C5, E5: more notes means less time left
   const ready = (async () => {
-    // Near-silent loop: a single least-significant bit of noise, far below hearing.
-    const sil = new Float32Array(RATE);
-    for (let i = 0; i < sil.length; i++) sil[i] = (Math.random() - .5) / 32767;
-    clips.silence = toWav(sil);
-    clips.w10 = await renderClip(3.6, WARN.map((f, i) => [i * .36, f, 1, 'bell']), .5);
-    clips.w5 = await renderClip(3.2, WARN.slice(0, 2).map((f, i) => [i * .36, f, 1, 'bell']), .5);
-    clips.w1 = await renderClip(2.8, [[0, WARN[0], 1, 'bell']], .5);
-    // End chime: low, warm two-tone bowl (F3 then A3), once every 20s, slow
-    // enough to finish a shower before reaching the phone. The first two rounds
-    // are a little softer; after that it repeats at a steady level.
-    const GAP = 20;
-    const motif = (t, v) => [[t, 174.61, v, 'bowl'], [t + 1.6, 220, v * .85, 'bowl']];
-    clips.alarmIntro = await renderClip(GAP * 2, [...motif(0, .6), ...motif(GAP, .8)], .6);
-    clips.alarmLoop = await renderClip(GAP, motif(0, 1), .6);
+    sounds.w10 = await renderClip(3.6, WARN.map((f, i) => [i * .36, f, 1, 'bell']), .5);
+    sounds.w5 = await renderClip(3.2, WARN.slice(0, 2).map((f, i) => [i * .36, f, 1, 'bell']), .5);
+    sounds.w1 = await renderClip(2.8, [[0, WARN[0], 1, 'bell']], .5);
+    // End chime: low, warm two-tone bowl, F3 then A3.
+    sounds.end = await renderClip(9, [[0, 174.61, 1, 'bowl'], [1.6, 220, .85, 'bowl']], .6);
   })();
 
-  let mode = null; // null | 'keepalive' | 'alarm'
-  function play(name, loop) {
-    const url = clips[name];
-    if (!url) { const m = mode; ready.then(() => { if (mode === m) play(name, loop); }); return; }
-    player.dataset.clip = name;
-    player.loop = loop;
-    if (player.src !== url) player.src = url;
-    try { player.currentTime = 0; } catch {}
+  // Mix sounds into one track. events = [[seconds, sound, gain], ...]
+  function buildTrack(events, seconds) {
+    let len = Math.ceil(seconds * RATE); len += len & 1;
+    const out = new Uint8Array(len).fill(SILENT);
+    for (const [t, snd, g] of events) {
+      const o = Math.round(t * RATE);
+      for (let i = 0; i < snd.length && o + i < len; i++) {
+        if (o + i >= 0) out[o + i] = mulaw(UNMU[out[o + i]] + snd[i] * g);
+      }
+    }
+    return wav(out);
+  }
+
+  // The plan from right now: pending reminders, then the end chime rounds.
+  function timelineFromNow() {
+    const rem = remaining() / 1000, ev = [];
+    if (state.status === 'running') {
+      for (const m of settings.marks) {
+        const at = m * 60;
+        if (at * 1000 < state.total && at < rem && !state.fired.includes(m)) ev.push([rem - at, sounds['w' + m], 1]);
+      }
+    }
+    // Rounds already missed (e.g. reopened late) are skipped.
+    const since = state.status === 'done' ? (now() - state.endAt) / 1000 : 0;
+    for (let i = Math.ceil(since / GAP); i < ROUNDS; i++) {
+      ev.push([rem + i * GAP - since, sounds.end, i === 0 ? .6 : i === 1 ? .8 : 1]);
+    }
+    const last = rem + (ROUNDS - 1) * GAP - since + sounds.end.length / RATE;
+    return [ev, Math.max(1, last)];
+  }
+
+  let mode = null; // null | 'track' | 'preview'
+  let trackUrl = null, trackStart = 0, needsSync = false;
+  function setSrc(url) {
+    if (trackUrl && trackUrl !== url) URL.revokeObjectURL(trackUrl);
+    trackUrl = url; player.loop = false; player.src = url;
+  }
+  // Build and play the track. Called inside a tap: iOS requires the first
+  // play() to come from one, and allows later ones on the same element.
+  function playTrack() {
+    mode = 'track';
+    if (!sounds.end) {
+      // Sounds still rendering (only right after launch): unlock now, play when ready.
+      setSrc(wav(new Uint8Array(RATE / 10).fill(SILENT)));
+      player.play().catch(() => {});
+      ready.then(() => { if (mode === 'track') playTrack(); });
+      return;
+    }
+    const [ev, len] = timelineFromNow();
+    trackStart = now(); needsSync = true;
+    setSrc(buildTrack(ev, len));
+    player.play().catch(() => {});
+    setMedia();
+  }
+  // Building takes a moment; skip ahead by however long it took.
+  player.addEventListener('playing', () => {
+    if (mode !== 'track' || !needsSync) return;
+    needsSync = false;
+    const lag = (now() - trackStart) / 1000;
+    if (lag > 0.1) try { player.currentTime = lag; } catch {}
+  });
+  player.addEventListener('ended', () => { mode = null; });
+  function stopSound() { mode = null; player.pause(); }
+  function preview(m) {
+    if (!sounds.w1) return;
+    mode = 'preview';
+    setSrc(buildTrack([[0, sounds['w' + m], 1]], sounds['w' + m].length / RATE));
     player.play().catch(() => {});
   }
-  function setMode(m) {
-    mode = m;
-    if (m === 'keepalive') play('silence', true);
-    else if (m === 'alarm') play('alarmIntro', false);
-    else player.pause();
+  const soundBlocked = () => mode === 'track' && player.paused;
+
+  // Lock screen / Control Center shows it like a track. No action handlers on
+  // purpose: iOS handles play/pause itself, which works even while the page sleeps.
+  function setMedia() {
+    if (!('mediaSession' in navigator) || !state) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: state.status === 'done' ? "Time's up" : 'Timer',
+        artist: state.status === 'done' ? 'Timer' : 'Ends ' + new Date(state.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+        artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }]
+      });
+    } catch {}
   }
-  player.addEventListener('ended', () => {
-    if (mode === 'alarm') play('alarmLoop', true);
-    else if (mode === 'keepalive') play('silence', true);
-  });
-  const chime = m => play('w' + m, false);
-  const soundBlocked = () => mode && player.paused;
-  function startAlarm() { if (mode !== 'alarm') setMode('alarm'); }
-  function stopAlarm() { if (mode === 'alarm') setMode(null); }
 
   /* ---------------- Wake lock ---------------- */
   let wake = null;
@@ -357,11 +429,12 @@
     if (settings.marks.includes(m)) settings.marks = settings.marks.filter(x => x !== m);
     else {
       settings.marks.push(m);
-      if (!state || state.status !== 'done') chime(m); // preview
+      if (!state || state.status === 'paused') preview(m);
       // If that point already passed in a running timer, don't fire it late.
       if (state && remaining() <= m * 60000 && !state.fired.includes(m)) state.fired.push(m);
     }
     saveSettings(); saveState(); renderPills(); renderTicks();
+    if (state && state.status === 'running') playTrack(); // re-plan the track
   }));
 
   /* ---------------- Timer ---------------- */
@@ -387,39 +460,33 @@
       status: 'running', total, endAt: now() + total,
       fired: settings.marks.filter(m => m * 60000 >= total)
     };
-    setMode('keepalive'); // must start inside the tap, or iOS blocks it
+    playTrack(); // must start inside the tap, or iOS blocks it
     saveState(); keepAwake(true); render();
   }
   function pause() {
     state.remaining = remaining(); state.status = 'paused';
-    setMode(null); saveState(); render();
+    stopSound(); saveState(); render();
   }
   function resume() {
     state.endAt = now() + state.remaining; state.status = 'running';
-    setMode('keepalive'); saveState(); keepAwake(true); render();
+    playTrack(); saveState(); keepAwake(true); render();
   }
   function reset() {
-    setMode(null); state = null; saveState(); keepAwake(false); render();
+    stopSound(); state = null; saveState(); keepAwake(false); render();
     requestAnimationFrame(syncPicker);
   }
 
   function tick() {
-    if (state && state.status === 'done' && mode === 'alarm' && now() - state.endAt > 10 * 60000) {
-      setMode(null); // the end chime gives up after 10 minutes
-    }
     if (!state || state.status !== 'running') return;
     const rem = remaining();
     for (const m of settings.marks) {
       const ms = m * 60000;
       if (ms < state.total && rem <= ms && !state.fired.includes(m)) {
-        state.fired.push(m); saveState();
-        if (ms - rem < 5000) chime(m); // skip if we were asleep and it's long past
-        renderTicks();
+        state.fired.push(m); saveState(); renderTicks(); // the track plays the chime
       }
     }
     if (rem <= 0) {
-      state.status = 'done'; saveState(); render();
-      if (now() - state.endAt < 10 * 60000) startAlarm(); else setMode(null);
+      state.status = 'done'; saveState(); render(); setMedia(); // the track plays the end chime
     }
   }
 
@@ -453,31 +520,10 @@
     updateMainButton(); renderTicks(); frame();
   }
 
-  let lastMedia = '';
-  function updateMedia(rem) {
-    if (!('mediaSession' in navigator)) return;
-    const title = !state ? '' : state.status === 'done' ? "Time's up"
-      : Math.ceil(rem / 60000) + ' min ' + (state.status === 'paused' ? 'left · paused' : 'left');
-    const key = title + (state && state.status);
-    if (key === lastMedia) return;
-    lastMedia = key;
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: title || 'Timer', artist: 'Timer',
-        artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }]
-      });
-      if (state && state.status !== 'done') navigator.mediaSession.setPositionState({
-        duration: state.total / 1000, playbackRate: 1,
-        position: Math.min(state.total, state.total - rem) / 1000
-      });
-    } catch {}
-  }
-
   function frame() {
     if (!state) return;
     const rem = remaining();
-    updateMedia(rem);
-    if (soundBlocked() || (!mode && state.status === 'running')) {
+    if (soundBlocked() || (mode !== 'track' && state.status === 'running')) {
       $('ends').className = 'ends muted';
       $('ends').innerHTML = MUTED + 'Tap to turn sound on';
     } else $('ends').className = 'ends';
@@ -498,8 +544,6 @@
 
   (function loop() { tick(); frame(); requestAnimationFrame(loop); })();
   setInterval(tick, 500); // keeps checking even if animation frames are throttled
-  // In the background, timers are throttled but the playing track keeps
-  // reporting progress, so use that as a heartbeat too.
   player.addEventListener('timeupdate', tick);
 
   $('main').onclick = () => {
@@ -517,21 +561,11 @@
   });
   // After a relaunch or an interruption (a call, Siri), iOS needs a tap to allow sound again.
   const revive = e => {
-    if (!state || (mode && !player.paused) || e.target.closest('button')) return;
-    if (state.status === 'running') setMode('keepalive');
-    else if (state.status === 'done' && now() - state.endAt < 10 * 60000) setMode('alarm');
+    if (!state || (mode === 'track' && !player.paused) || e.target.closest('button')) return;
+    if (state.status === 'running' || (state.status === 'done' && now() - state.endAt < ROUNDS * GAP * 1000)) playTrack();
   };
   document.addEventListener('touchend', revive, { passive: true });
   document.addEventListener('click', revive);
-
-  // Lock-screen controls.
-  if ('mediaSession' in navigator) {
-    const ms = navigator.mediaSession, on = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
-    on('pause', () => { if (state && state.status === 'running') pause(); else if (state && state.status === 'done') reset(); });
-    on('play', () => { if (state && state.status === 'paused') resume(); });
-    on('stop', reset);
-    ['seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack'].forEach(a => on(a, null));
-  }
 
   /* ---------------- Boot ---------------- */
   if (state && state.status === 'done' && now() - state.endAt > 60 * 60000) state = null;
@@ -539,8 +573,7 @@
     state.status = 'done'; saveState();
   }
   // A reopened timer has its time right, but iOS won't play sound until the first tap.
-  if (state && state.status === 'running') mode = 'keepalive';
-  if (state && state.status === 'done' && now() - state.endAt < 10 * 60000) mode = 'alarm';
+  if (state && (state.status === 'running' || (state.status === 'done' && now() - state.endAt < ROUNDS * GAP * 1000))) mode = 'track';
   renderPills(); render();
   requestAnimationFrame(syncPicker);
   if (state) keepAwake(true);
