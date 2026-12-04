@@ -118,6 +118,7 @@
     color: var(--muted); font-size: 16px; font-variant-numeric: tabular-nums;
   }
   .ends svg { width: 14px; height: 14px; }
+  .ends.muted { color: var(--warm); }
 
   [data-status="paused"] .ring .prog { stroke: var(--muted); }
   [data-status="paused"] .time { opacity: .55; }
@@ -150,13 +151,7 @@
   [data-status="done"] .stop { display: block; }
 
   /* ---------- Chime settings ---------- */
-  .card {
-    width: 100%; margin-top: auto;
-    background: var(--surface); border-radius: 22px; padding: 16px;
-  }
-  .card h2 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
-  .card p { margin: 0 0 14px; font-size: 13.5px; line-height: 1.4; color: var(--muted); }
-  .pills { display: flex; gap: 8px; }
+  .pills { width: 100%; margin-top: auto; display: flex; gap: 8px; }
   .pill {
     flex: 1; height: 44px; border-radius: 22px;
     display: flex; align-items: center; justify-content: center; gap: 7px;
@@ -199,15 +194,12 @@
   </div>
   <button class="stop" id="stop">Stop</button>
 
-  <section class="card">
-    <h2>Gentle chimes</h2>
-    <p>A soft chime when this much time is left. The end chime repeats quietly until you stop it.</p>
-    <div class="pills" id="pills">
-      <button class="pill" data-min="10"><span class="dot"></span>10 min</button>
-      <button class="pill" data-min="5"><span class="dot"></span>5 min</button>
-      <button class="pill" data-min="1"><span class="dot"></span>1 min</button>
-    </div>
-  </section>
+  <div class="pills" id="pills" aria-label="Chime when this much time is left">
+    <button class="pill" data-min="10"><span class="dot"></span>10 min</button>
+    <button class="pill" data-min="5"><span class="dot"></span>5 min</button>
+    <button class="pill" data-min="1"><span class="dot"></span>1 min</button>
+  </div>
+  <audio id="player" playsinline preload="auto"></audio>
 </main>
 
 <script>
@@ -224,63 +216,95 @@
   const saveSettings = () => store.set('settings', settings);
   const saveState = () => store.set('state', state);
 
-  /* ---------------- Audio ---------------- */
-  let ctx, master;
-  function audio() {
-    if (!ctx) {
-      // 'playback' lets chimes sound even with the ring/silent switch on.
-      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
-      ctx = new (window.AudioContext || window.webkitAudioContext)();
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass'; lp.frequency.value = 4200;
-      master = ctx.createGain(); master.gain.value = 0.55;
-      master.connect(lp); lp.connect(ctx.destination);
-    }
-    if (ctx.state !== 'running') ctx.resume().catch(() => {});
-    return ctx;
-  }
-  function unlock() {
-    const c = audio();
-    const s = c.createBufferSource();
-    s.buffer = c.createBuffer(1, 1, 22050);
-    s.connect(c.destination); s.start(0);
-  }
-  // A soft bell: sine partials, gentle attack, long exponential tail.
-  function bell(when, freq, vol = 1) {
-    const c = audio();
-    [[1, 1, 2.8], [2, .2, 1.4], [3.01, .05, .7], [4.16, .025, .45]].forEach(([r, g, d]) => {
-      const o = c.createOscillator(), gn = c.createGain();
-      o.type = 'sine'; o.frequency.value = freq * r;
-      gn.gain.setValueAtTime(0.0001, when);
-      gn.gain.exponentialRampToValueAtTime(0.2 * g * vol, when + 0.025);
-      gn.gain.exponentialRampToValueAtTime(0.0001, when + d);
-      o.connect(gn).connect(master);
-      o.start(when); o.stop(when + d + 0.05);
-    });
-  }
-  const NOTES = [784, 1047, 1319]; // G5, C6, E6
-  function chime(mark) {
-    const c = audio(), t = c.currentTime + 0.05;
-    const n = mark >= 10 ? 3 : mark >= 5 ? 2 : 1;
-    for (let i = 0; i < n; i++) bell(t + i * 0.34, NOTES[i], 0.9);
+  /* ---------------- Audio ----------------
+     iOS freezes a home-screen web app soon after it stops making sound. So while a
+     timer runs, one <audio> element plays a looping, inaudible track. That keeps the
+     app awake in the background and on the lock screen, so chimes still fire. Every
+     sound is rendered once into a small WAV and played through that same element. */
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+  const player = $('player');
+  const clips = {};
+  const RATE = 44100;
+
+  function toWav(data) {
+    const buf = new ArrayBuffer(44 + data.length * 2), v = new DataView(buf);
+    const w = (o, str) => [...str].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF'); v.setUint32(4, 36 + data.length * 2, true); w(8, 'WAVEfmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true);
+    v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    w(36, 'data'); v.setUint32(40, data.length * 2, true);
+    for (let i = 0; i < data.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, data[i])) * 32767, true);
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
   }
 
-  let alarmTimer = null, alarmCount = 0;
-  function alarmMotif() {
-    const c = audio(), t = c.currentTime + 0.05;
-    const vol = Math.min(1, 0.55 + alarmCount * 0.08); // eases in over the first few repeats
-    bell(t, 1319, vol);
-    bell(t + 0.42, 1047, vol * 0.9);
-    alarmCount++;
-    // Give up after ~10 minutes so it never chimes all day.
-    if (alarmCount > 210) stopAlarm();
+  // Render a clip. `notes` = [time, freq, volume, kind]. Normalised so the loudest
+  // moment hits `peak`, which keeps the loudness predictable on every device.
+  async function renderClip(seconds, notes, peak) {
+    const ctx = new OfflineAudioContext(1, Math.ceil(seconds * RATE), RATE);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass'; lp.frequency.value = 3200; lp.connect(ctx.destination);
+    for (const [t, f, vol, kind] of notes) {
+      // bell: bright, quick strike.  bowl: slower bloom, long warm tail, slight shimmer.
+      const parts = kind === 'bowl'
+        ? [[1, 1, 5.5], [1.004, .6, 5.5], [2.0, .22, 3], [2.76, .08, 2], [5.4, .015, 1]]
+        : [[1, 1, 2.6], [2, .18, 1.3], [3.01, .04, .7], [4.16, .02, .45]];
+      const attack = kind === 'bowl' ? 0.06 : 0.025;
+      for (const [r, g, d] of parts) {
+        const o = ctx.createOscillator(), gn = ctx.createGain();
+        o.frequency.value = f * r;
+        gn.gain.setValueAtTime(0.0001, t);
+        gn.gain.exponentialRampToValueAtTime(g * vol, t + attack);
+        gn.gain.exponentialRampToValueAtTime(0.0001, t + d);
+        o.connect(gn).connect(lp); o.start(t); o.stop(t + d + 0.05);
+      }
+    }
+    const data = (await ctx.startRendering()).getChannelData(0);
+    let max = 0; for (const x of data) max = Math.max(max, Math.abs(x));
+    if (max) for (let i = 0; i < data.length; i++) data[i] *= peak / max;
+    return toWav(data);
   }
-  function startAlarm() {
-    if (alarmTimer) return;
-    alarmCount = 0; alarmMotif();
-    alarmTimer = setInterval(alarmMotif, 2800);
+
+  const WARN = [392, 523.25, 659.25]; // G4, C5, E5: more notes means less time left
+  const ready = (async () => {
+    // Near-silent loop: a single least-significant bit of noise, far below hearing.
+    const sil = new Float32Array(RATE);
+    for (let i = 0; i < sil.length; i++) sil[i] = (Math.random() - .5) / 32767;
+    clips.silence = toWav(sil);
+    clips.w10 = await renderClip(3.6, WARN.map((f, i) => [i * .36, f, 1, 'bell']), .5);
+    clips.w5 = await renderClip(3.2, WARN.slice(0, 2).map((f, i) => [i * .36, f, 1, 'bell']), .5);
+    clips.w1 = await renderClip(2.8, [[0, WARN[0], 1, 'bell']], .5);
+    // End chime: low, warm two-tone bowl (F4 then A4) every 5s. The first loop
+    // fades in over four rounds; after that it repeats at a steady, soft level.
+    const motif = (t, v) => [[t, 349.23, v, 'bowl'], [t + 1.3, 440, v * .8, 'bowl']];
+    clips.alarmIntro = await renderClip(20, [0, 5, 10, 15].flatMap((t, i) => motif(t, .45 + i * .18)), .55);
+    clips.alarmLoop = await renderClip(5, motif(0, 1), .55);
+  })();
+
+  let mode = null; // null | 'keepalive' | 'alarm'
+  function play(name, loop) {
+    const url = clips[name];
+    if (!url) { const m = mode; ready.then(() => { if (mode === m) play(name, loop); }); return; }
+    player.dataset.clip = name;
+    player.loop = loop;
+    if (player.src !== url) player.src = url;
+    try { player.currentTime = 0; } catch {}
+    player.play().catch(() => {});
   }
-  function stopAlarm() { clearInterval(alarmTimer); alarmTimer = null; }
+  function setMode(m) {
+    mode = m;
+    if (m === 'keepalive') play('silence', true);
+    else if (m === 'alarm') play('alarmIntro', false);
+    else player.pause();
+  }
+  player.addEventListener('ended', () => {
+    if (mode === 'alarm') play('alarmLoop', true);
+    else if (mode === 'keepalive') play('silence', true);
+  });
+  const chime = m => play('w' + m, false);
+  const soundBlocked = () => mode && player.paused;
+  function startAlarm() { if (mode !== 'alarm') setMode('alarm'); }
+  function stopAlarm() { if (mode === 'alarm') setMode(null); }
 
   /* ---------------- Wake lock ---------------- */
   let wake = null;
@@ -331,7 +355,7 @@
     if (settings.marks.includes(m)) settings.marks = settings.marks.filter(x => x !== m);
     else {
       settings.marks.push(m);
-      unlock(); chime(m); // preview
+      if (!state || state.status !== 'done') chime(m); // preview
       // If that point already passed in a running timer, don't fire it late.
       if (state && remaining() <= m * 60000 && !state.fired.includes(m)) state.fired.push(m);
     }
@@ -351,33 +375,36 @@
     const ss = String(s).padStart(2, '0');
     return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
   }
+  const MUTED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m22 9-6 6m0-6 6 6"/></svg>';
   const BELL = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-1.6 1.6a.8.8 0 0 0 .57 1.4h16.06a.8.8 0 0 0 .57-1.4Z"/></svg>';
 
   function start() {
     const total = pickedMs();
     if (!total) return;
-    unlock();
     state = {
       status: 'running', total, endAt: now() + total,
       fired: settings.marks.filter(m => m * 60000 >= total)
     };
+    setMode('keepalive'); // must start inside the tap, or iOS blocks it
     saveState(); keepAwake(true); render();
   }
   function pause() {
     state.remaining = remaining(); state.status = 'paused';
-    saveState(); render();
+    setMode(null); saveState(); render();
   }
   function resume() {
-    unlock();
     state.endAt = now() + state.remaining; state.status = 'running';
-    saveState(); keepAwake(true); render();
+    setMode('keepalive'); saveState(); keepAwake(true); render();
   }
   function reset() {
-    stopAlarm(); state = null; saveState(); keepAwake(false); render();
+    setMode(null); state = null; saveState(); keepAwake(false); render();
     requestAnimationFrame(syncPicker);
   }
 
   function tick() {
+    if (state && state.status === 'done' && mode === 'alarm' && now() - state.endAt > 10 * 60000) {
+      setMode(null); // the end chime gives up after 10 minutes
+    }
     if (!state || state.status !== 'running') return;
     const rem = remaining();
     for (const m of settings.marks) {
@@ -390,7 +417,7 @@
     }
     if (rem <= 0) {
       state.status = 'done'; saveState(); render();
-      if (now() - state.endAt < 10 * 60000) startAlarm();
+      if (now() - state.endAt < 10 * 60000) startAlarm(); else setMode(null);
     }
   }
 
@@ -424,25 +451,54 @@
     updateMainButton(); renderTicks(); frame();
   }
 
+  let lastMedia = '';
+  function updateMedia(rem) {
+    if (!('mediaSession' in navigator)) return;
+    const title = !state ? '' : state.status === 'done' ? "Time's up"
+      : Math.ceil(rem / 60000) + ' min ' + (state.status === 'paused' ? 'left · paused' : 'left');
+    const key = title + (state && state.status);
+    if (key === lastMedia) return;
+    lastMedia = key;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: title || 'Timer', artist: 'Timer',
+        artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }]
+      });
+      if (state && state.status !== 'done') navigator.mediaSession.setPositionState({
+        duration: state.total / 1000, playbackRate: 1,
+        position: Math.min(state.total, state.total - rem) / 1000
+      });
+    } catch {}
+  }
+
   function frame() {
     if (!state) return;
     const rem = remaining();
+    updateMedia(rem);
+    if (soundBlocked() || (!mode && state.status === 'running')) {
+      $('ends').className = 'ends muted';
+      $('ends').innerHTML = MUTED + 'Tap to turn sound on';
+    } else $('ends').className = 'ends';
+    const blocked = $('ends').classList.contains('muted');
     if (state.status === 'done') {
       $('time').textContent = '+' + fmt(Math.max(0, now() - state.endAt - 999));
-      $('ends').innerHTML = BELL + "Time's up";
+      if (!blocked) $('ends').innerHTML = BELL + "Time's up";
       $('prog').style.strokeDasharray = C; $('prog').style.strokeDashoffset = 0;
       return;
     }
     $('time').textContent = fmt(rem);
     $('prog').style.strokeDasharray = C;
     $('prog').style.strokeDashoffset = C * (1 - rem / state.total);
-    $('ends').innerHTML = state.status === 'paused'
+    if (!blocked) $('ends').innerHTML = state.status === 'paused'
       ? 'Paused'
       : BELL + new Date(state.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
   (function loop() { tick(); frame(); requestAnimationFrame(loop); })();
   setInterval(tick, 500); // keeps checking even if animation frames are throttled
+  // In the background, timers are throttled but the playing track keeps
+  // reporting progress, so use that as a heartbeat too.
+  player.addEventListener('timeupdate', tick);
 
   $('main').onclick = () => {
     if (!state) start();
@@ -455,17 +511,34 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     if (state) keepAwake(true);
-    if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
     tick(); render();
   });
-  // iOS can suspend audio after an interruption; any touch revives it.
-  document.addEventListener('touchstart', () => { if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); }, { passive: true });
+  // After a relaunch or an interruption (a call, Siri), iOS needs a tap to allow sound again.
+  const revive = e => {
+    if (!state || (mode && !player.paused) || e.target.closest('button')) return;
+    if (state.status === 'running') setMode('keepalive');
+    else if (state.status === 'done' && now() - state.endAt < 10 * 60000) setMode('alarm');
+  };
+  document.addEventListener('touchend', revive, { passive: true });
+  document.addEventListener('click', revive);
+
+  // Lock-screen controls.
+  if ('mediaSession' in navigator) {
+    const ms = navigator.mediaSession, on = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
+    on('pause', () => { if (state && state.status === 'running') pause(); else if (state && state.status === 'done') reset(); });
+    on('play', () => { if (state && state.status === 'paused') resume(); });
+    on('stop', reset);
+    ['seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack'].forEach(a => on(a, null));
+  }
 
   /* ---------------- Boot ---------------- */
   if (state && state.status === 'done' && now() - state.endAt > 60 * 60000) state = null;
   if (state && state.status === 'running' && remaining() <= 0) {
-    state.status = 'done'; saveState(); // audio needs a tap after a reload, so stay quiet
+    state.status = 'done'; saveState();
   }
+  // A reopened timer has its time right, but iOS won't play sound until the first tap.
+  if (state && state.status === 'running') mode = 'keepalive';
+  if (state && state.status === 'done' && now() - state.endAt < 10 * 60000) mode = 'alarm';
   renderPills(); render();
   requestAnimationFrame(syncPicker);
   if (state) keepAwake(true);
