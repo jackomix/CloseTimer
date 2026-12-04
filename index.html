@@ -301,6 +301,7 @@
     sounds.w10 = await renderClip(3.6, WARN.map((f, i) => [i * .36, f, 1, 'bell']), .5);
     sounds.w5 = await renderClip(3.2, WARN.slice(0, 2).map((f, i) => [i * .36, f, 1, 'bell']), .5);
     sounds.w1 = await renderClip(2.8, [[0, WARN[0], 1, 'bell']], .5);
+    sounds.cue = await renderClip(2.4, [[0, 523.25, 1, 'bell']], .4);
     // End chime: a gentle high-then-low pair, C5 then F4.
     sounds.end = await renderClip(5.5, [[0, 523.25, .85, 'soft'], [0.9, 349.23, 1, 'soft']], .6);
   })();
@@ -322,8 +323,10 @@
   }
 
   // The plan from right now: pending reminders, then the end chime rounds.
-  function timelineFromNow() {
+  function timelineFromNow(cue) {
     const rem = remaining() / 1000, ev = [];
+    // A soft note right away, so you can tell your volume is up before you walk off.
+    if (cue) ev.push([0.15, sounds.cue, 1]);
     if (state.status === 'running') {
       for (const m of settings.marks) {
         const at = m * 60;
@@ -347,16 +350,18 @@
   }
   // Build and play the track. Called inside a tap: iOS requires the first
   // play() to come from one, and allows later ones on the same element.
-  function playTrack() {
+  let cueUntil = 0;
+  function playTrack(cue = false) {
     mode = 'track';
+    if (cue) cueUntil = now() + 4500;
     if (!sounds.end) {
       // Sounds still rendering (only right after launch): unlock now, play when ready.
       setSrc(wav(new Int16Array(1102)));
       player.play().catch(() => {});
-      ready.then(() => { if (mode === 'track') playTrack(); });
+      ready.then(() => { if (mode === 'track') playTrack(cue); });
       return;
     }
-    const [ev, len] = timelineFromNow();
+    const [ev, len] = timelineFromNow(cue);
     trackStart = now(); needsSync = true;
     setSrc(buildTrack(ev, len));
     player.play().catch(() => {});
@@ -463,6 +468,7 @@
     return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
   }
   const MUTED = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="m22 9-6 6m0-6 6 6"/></svg>';
+  const SPEAKER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
   const BELL = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-1.6 1.6a.8.8 0 0 0 .57 1.4h16.06a.8.8 0 0 0 .57-1.4Z"/></svg>';
 
   function start() {
@@ -472,7 +478,7 @@
       status: 'running', total, endAt: now() + total,
       fired: settings.marks.filter(m => m * 60000 >= total)
     };
-    playTrack(); // must start inside the tap, or iOS blocks it
+    playTrack(true); // must start inside the tap, or iOS blocks it
     saveState(); keepAwake(true); render();
   }
   function pause() {
@@ -481,7 +487,7 @@
   }
   function resume() {
     state.endAt = now() + state.remaining; state.status = 'running';
-    playTrack(); saveState(); keepAwake(true); render();
+    playTrack(true); saveState(); keepAwake(true); render();
   }
   function reset() {
     stopSound(); state = null; saveState(); keepAwake(false); render();
@@ -538,6 +544,9 @@
     if (soundBlocked() || (mode !== 'track' && state.status === 'running')) {
       $('ends').className = 'ends muted';
       $('ends').innerHTML = MUTED + 'Tap to turn sound on';
+    } else if (state.status === 'running' && now() < cueUntil) {
+      $('ends').className = 'ends muted';
+      $('ends').innerHTML = SPEAKER + 'Volume check';
     } else $('ends').className = 'ends';
     const blocked = $('ends').classList.contains('muted');
     if (state.status === 'done') {
@@ -574,7 +583,7 @@
   // After a relaunch or an interruption (a call, Siri), iOS needs a tap to allow sound again.
   const revive = e => {
     if (!state || (mode === 'track' && !player.paused) || e.target.closest('button')) return;
-    if (state.status === 'running' || (state.status === 'done' && now() - state.endAt < ROUNDS * GAP * 1000)) playTrack();
+    if (state.status === 'running' || (state.status === 'done' && now() - state.endAt < ROUNDS * GAP * 1000)) playTrack(true);
   };
   document.addEventListener('touchend', revive, { passive: true });
   document.addEventListener('click', revive);
